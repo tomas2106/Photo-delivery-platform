@@ -18,6 +18,17 @@ def is_valid_admin(request):
     return admin_pin == settings.ADMIN_MASTER_PIN
 
 
+def get_protected_purchased_urls():
+    """Retorna el conjunto de URLs que pertenecen a órdenes pagadas o con entrega habilitada."""
+    protected_urls = set()
+    for order in Order.objects.all():
+        if order.delivery_enabled or order.status == 'paid':
+            for item in (order.purchased_photos or []):
+                if isinstance(item, dict) and item.get('url'):
+                    protected_urls.add(item['url'])
+    return protected_urls
+
+
 @api_view(['POST'])
 def verify_admin_pin(request):
     pin = request.data.get('pin', '')
@@ -64,24 +75,15 @@ def event_detail_manage(request, event_id):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     if request.method == 'DELETE':
-        # Recolectar todas las URLs de Cloudinary del evento (fotos + portada)
         event_urls = list(event.photos.values_list('url', flat=True))
         if event.cover_image:
             event_urls.append(event.cover_image)
 
-        # Proteger las URLs de fotos que pertenecen a pedidos con link habilitado o pagados
-        protected_urls = set()
-        for order in Order.objects.all():
-            if order.delivery_enabled or order.status == 'paid':
-                for item in (order.purchased_photos or []):
-                    if isinstance(item, dict) and item.get('url'):
-                        protected_urls.add(item['url'])
+        protected_urls = get_protected_purchased_urls()
 
-        # Eliminar en Cloudinary SOLO el relleno (las fotos que nadie compró)
         urls_to_delete = list({u for u in event_urls if u and u not in protected_urls})
         cloudinary_result = delete_cloudinary_urls(urls_to_delete)
 
-        # Asegurar snapshot de título en las órdenes vinculadas antes de eliminar el evento
         event.orders.filter(event_title_snapshot='').update(event_title_snapshot=event.title)
 
         event.delete()
@@ -93,6 +95,82 @@ def event_detail_manage(request, event_id):
             },
             status=status.HTTP_200_OK,
         )
+
+
+@api_view(['POST'])
+def cleanup_unsold_event_photos(request, event_id):
+    """Elimina de Cloudinary y del evento las fotos no vendidas, conservando las vendidas y la portada."""
+    if not is_valid_admin(request):
+        return Response({'detail': 'No autorizado'}, status=status.HTTP_401_UNAUTHORIZED)
+
+    event = get_object_or_404(Event, id=event_id)
+    protected_urls = get_protected_purchased_urls()
+
+    # Tambien recolectar codigos/urls de ordenes pagadas directamente vinculadas a este evento
+    event_paid_orders = event.orders.filter(status='paid') | event.orders.filter(delivery_enabled=True)
+    sold_codes = set()
+    for order in event_paid_orders:
+        for code in (order.photo_codes or []):
+            if code:
+                sold_codes.add(code)
+        for item in (order.purchased_photos or []):
+            if isinstance(item, dict):
+                if item.get('url'):
+                    protected_urls.add(item['url'])
+                if item.get('code'):
+                    sold_codes.add(item['code'])
+
+    all_photos = list(event.photos.all())
+    photos_to_keep = []
+    photos_to_remove = []
+
+    for photo in all_photos:
+        is_sold = (photo.url in protected_urls) or (photo.code in sold_codes)
+        if is_sold:
+            photos_to_keep.append(photo)
+        else:
+            photos_to_remove.append(photo)
+
+    # Si ninguna foto fue vendida, conservar al menos la portada si pertenece al evento
+    if not photos_to_keep and event.cover_image:
+        cover_match = next((p for p in photos_to_remove if p.url == event.cover_image), None)
+        if cover_match:
+            photos_to_remove.remove(cover_match)
+            photos_to_keep.append(cover_match)
+
+    # Nunca borrar la portada actual de Cloudinary aunque no haya sido comprada
+    urls_to_delete_cloudinary = list({
+        p.url for p in photos_to_remove
+        if p.url and p.url != event.cover_image and p.url not in protected_urls
+    })
+
+    cloudinary_result = delete_cloudinary_urls(urls_to_delete_cloudinary)
+
+    # Eliminar de la base de datos las fotos no vendidas
+    ids_to_delete = [p.id for p in photos_to_remove]
+    if ids_to_delete:
+        Photo.objects.filter(id__in=ids_to_delete).delete()
+
+    # Reordenar las fotos conservadas y asegurar portada valida
+    for idx, photo in enumerate(photos_to_keep):
+        if photo.order != idx:
+            photo.order = idx
+            photo.save(update_fields=['order'])
+
+    if photos_to_keep and not event.cover_image:
+        event.cover_image = photos_to_keep[0].url
+        event.save(update_fields=['cover_image'])
+
+    event.refresh_from_db()
+    return Response(
+        {
+            'removedCount': len(photos_to_remove),
+            'keptCount': len(photos_to_keep),
+            'cloudinaryCleanup': cloudinary_result,
+            'event': FullEventSerializer(event).data,
+        },
+        status=status.HTTP_200_OK,
+    )
 
 
 @api_view(['POST'])
@@ -139,7 +217,6 @@ def create_order(request):
     discount_amount = max(0, int(request.data.get('discountAmount', 0)))
     total_amount = max(0, int(request.data.get('totalAmount', 0)))
 
-    # Guardar snapshot exacto [{code, url}] de las fotos seleccionadas para que sobreviva si borras el evento
     selected_photos_qs = Photo.objects.filter(event=event, id__in=photo_ids)
     photo_map = {str(p.id): {'code': p.code, 'url': p.url} for p in selected_photos_qs}
     purchased_snapshot = [
@@ -252,7 +329,6 @@ def admin_order_manage(request, order_id):
         return Response(OrderSerializer(order).data)
 
     if request.method == 'DELETE':
-        # 1. Descontar selection_count en las fotos de esa orden para que no aparezcan como más pedidas
         purchased_urls = [
             item.get('url')
             for item in (order.purchased_photos or [])
@@ -274,7 +350,6 @@ def admin_order_manage(request, order_id):
                 )
             )
         elif purchased_urls:
-            # Si el evento padre ya fue eliminado, limpiar sus fotos de Cloudinary al borrar la orden
             delete_cloudinary_urls(purchased_urls)
 
         order.delete()
