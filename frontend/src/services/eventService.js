@@ -140,6 +140,16 @@ export const updateEvent = async (eventId, updatedFields) => {
   return response.json();
 };
 
+export const cleanupUnsoldPhotos = async (eventId) => {
+  const response = await fetch(`${API_BASE_URL}/events/${eventId}/cleanup/`, {
+    method: 'POST',
+    headers: getAdminHeaders(),
+  });
+
+  if (!response.ok) throw new Error('Error al limpiar fotografías no vendidas');
+  return response.json();
+};
+
 export const deleteEvent = async (eventId) => {
   const response = await fetch(`${API_BASE_URL}/events/${eventId}/`, {
     method: 'DELETE',

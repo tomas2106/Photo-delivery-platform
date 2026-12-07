@@ -29,6 +29,7 @@ import {
   PackageCheck,
   Clock,
   CalendarClock,
+  Sparkles,
 } from 'lucide-react';
 import { CATEGORY_STRUCTURE, STUDIO_CONFIG } from '../data/eventsData';
 import {
@@ -36,6 +37,7 @@ import {
   createEvent,
   updateEvent,
   deleteEvent,
+  cleanupUnsoldPhotos,
   getAdminAnalytics,
   updateOrderManage,
   deleteOrder,
@@ -55,7 +57,6 @@ const extractCleanCode = (rawName, fallbackIndex) => {
   return decodeURIComponent(withoutExt) || `TOMASPH_${String(fallbackIndex + 1).padStart(3, '0')}`;
 };
 
-// Lee la hora original de disparo (EXIF DateTimeOriginal) directo en el navegador sin librerías externas
 const extractExifCapturedHour = async (file) => {
   try {
     const slice = file.slice(0, 128 * 1024);
@@ -88,6 +89,7 @@ export default function AdminPanel({ events, onEventsUpdated, onClose }) {
   const [authError, setAuthError] = useState(false);
   const [isVerifying, setIsVerifying] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [cleaningEventId, setCleaningEventId] = useState(null);
 
   const [activeTab, setActiveTab] = useState('events');
   const [analyticsData, setAnalyticsData] = useState(null);
@@ -436,6 +438,31 @@ export default function AdminPanel({ events, onEventsUpdated, onClose }) {
     await onEventsUpdated();
   };
 
+  const handleCleanupUnsold = async (ev) => {
+    const confirmMsg =
+      `¿Limpiar fotos NO vendidas de "${ev.title}"?\n\n` +
+      `• Se eliminarán de Cloudinary y de la galería todas las fotos que NO fueron compradas.\n` +
+      `• Se conservarán las fotos vendidas y la portada para mantener el evento como portafolio.`;
+
+    if (!window.confirm(confirmMsg)) return;
+
+    setCleaningEventId(ev.id);
+    try {
+      const res = await cleanupUnsoldPhotos(ev.id);
+      if (editingEventId === ev.id) {
+        resetForm();
+      }
+      await onEventsUpdated();
+      alert(
+        `Limpieza completada:\n• Eliminadas de Cloudinary: ${res.removedCount} fotos\n• Conservadas en el evento: ${res.keptCount} fotos`
+      );
+    } catch {
+      alert('No se pudo completar la limpieza de fotografías no vendidas.');
+    } finally {
+      setCleaningEventId(null);
+    }
+  };
+
   const handleDelete = async (id, eventTitle) => {
     const confirmMsg =
       `¿Seguro que deseas eliminar "${eventTitle}"?\n\n` +
@@ -749,7 +776,6 @@ export default function AdminPanel({ events, onEventsUpdated, onClose }) {
           </div>
         </div>
 
-        {/* Selector de modalidad de entrega: Manual (Drive) vs Link automático */}
         <div className="pt-2.5 border-t border-neutral-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="text-[11px] font-bold text-neutral-600 mr-1">
@@ -989,7 +1015,6 @@ export default function AdminPanel({ events, onEventsUpdated, onClose }) {
                 </div>
               </div>
 
-              {/* SECCIÓN 1: PEDIDOS PENDIENTES POR CONFIRMAR / ENTREGAR */}
               <div className="bg-white rounded-2xl p-5 border border-neutral-200">
                 <div className="flex items-center justify-between gap-2 mb-1">
                   <h3 className="font-bold text-base text-neutral-950 flex items-center gap-2">
@@ -1012,7 +1037,6 @@ export default function AdminPanel({ events, onEventsUpdated, onClose }) {
                 )}
               </div>
 
-              {/* SECCIÓN 2: ENTREGAS REALIZADAS / PAGADAS (DRIVE Y LINK) */}
               <div className="bg-white rounded-2xl p-5 border border-neutral-200">
                 <div className="flex items-center justify-between gap-2 mb-1">
                   <h3 className="font-bold text-base text-neutral-950 flex items-center gap-2">
@@ -1035,7 +1059,6 @@ export default function AdminPanel({ events, onEventsUpdated, onClose }) {
                 )}
               </div>
 
-              {/* Eventos más vistos y Fotos más elegidas */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                 <div className="bg-white rounded-2xl p-5 border border-neutral-200 min-w-0">
                   <h3 className="font-bold text-sm text-neutral-950 mb-3">
@@ -1347,7 +1370,6 @@ export default function AdminPanel({ events, onEventsUpdated, onClose }) {
                 )}
               </div>
 
-              {/* OPCIONES MODULARES: Filtro horario EXIF + Fecha límite de galería */}
               <div className="bg-neutral-50 p-3.5 rounded-xl border border-neutral-200 space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0">
@@ -1655,6 +1677,7 @@ export default function AdminPanel({ events, onEventsUpdated, onClose }) {
                   {paginatedAdminEvents.map((ev) => {
                     const activeStatus = ev.isActive !== false;
                     const hasPin = ev.requiresPin !== false && Boolean(ev.pin);
+                    const isCleaningThis = cleaningEventId === ev.id;
                     return (
                       <div
                         key={ev.id}
@@ -1765,6 +1788,21 @@ export default function AdminPanel({ events, onEventsUpdated, onClose }) {
                                   <Eye className="w-3.5 h-3.5" /> Mostrar
                                 </>
                               )}
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={isCleaningThis}
+                              onClick={() => handleCleanupUnsold(ev)}
+                              title="Eliminar de Cloudinary las fotos no vendidas y conservar las vendidas como portafolio"
+                              className="text-xs font-semibold text-emerald-700 hover:bg-emerald-50 flex items-center gap-1 px-2 py-1 rounded-lg transition disabled:opacity-50"
+                            >
+                              {isCleaningThis ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Sparkles className="w-3.5 h-3.5" />
+                              )}
+                              Limpiar no vendidas
                             </button>
 
                             <button
